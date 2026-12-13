@@ -6,13 +6,16 @@
 <meta name="theme-color" content="#0f1115">
 <title>RJ Voice Coach</title>
 <style>
-  :root { --bg:#0f1115; --card:#181b22; --line:#262a33; --text:#e8eaf0; --dim:#8a90a0; --accent:#4f8cff; --ok:#3fbf7f; --warn:#e0a03a; }
+  :root { --bg:#0f1115; --card:#181b22; --line:#262a33; --text:#e8eaf0; --dim:#8a90a0; --accent:#4f8cff; --live:#3fbf7f; --talk:#e0a03a; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:18px 16px 40px; }
   h1 { font-size:20px; margin:0 0 4px; }
   .sub { color:var(--dim); font-size:13px; margin-bottom:16px; }
-  #status { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:14px; font-size:15px; }
-  #status b { color:var(--accent); }
+  #orb { width:120px; height:120px; border-radius:50%; margin:10px auto 14px; background:#20242d; border:3px solid var(--line); transition:all .15s; }
+  #orb.listening { border-color:var(--live); box-shadow:0 0 24px #3fbf7f55; }
+  #orb.speaking { border-color:var(--talk); box-shadow:0 0 30px #e0a03a66; transform:scale(1.06); }
+  #orb.thinking { border-color:var(--accent); }
+  #status { text-align:center; color:var(--dim); margin-bottom:14px; min-height:22px; }
   #go { width:100%; padding:20px; font-size:19px; font-weight:600; border:0; border-radius:14px; background:var(--accent); color:#fff; }
   #go.live { background:#c0392b; }
   .label { color:var(--dim); font-size:13px; margin:18px 0 8px; }
@@ -29,14 +32,14 @@
 </head>
 <body>
 <h1>RJ Voice Coach</h1>
-<div class="sub">Plug in your earphones, tap start, and talk. Say "slower", "faster" or "preset 15" anytime.</div>
-<div id="status">Ready. Pace: <b id="paceName"></b></div>
-<button id="go">Start talking</button>
+<div class="sub">Earphones in, tap once, then just talk like on a call. Interrupt anytime. Say "slower" or "faster" to change the pace.</div>
+<div id="orb"></div>
+<div id="status">Getting ready…</div>
+<button id="go" disabled>Start</button>
 <div class="label">Pace (tap or say it)</div>
 <div id="presets"></div>
 <div id="log"></div>
 <audio id="remote" autoplay playsinline></audio>
-<audio id="tts" playsinline></audio>
 <script>
 (function () {
   var BASE = '';
@@ -44,191 +47,102 @@
   if (!/^https:\/\/[^/]+\/webhook\/voice-coach-[A-Za-z0-9]+$/.test(BASE)) BASE = '';
   var HDR = { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': '1' };
   var PRESETS = {
-    '14': { mode: 'exact', speed: 0.85, pause: 700, qpause: 1100, name: '0.85 + medium pauses' },
-    '15': { mode: 'exact', speed: 0.8, pause: 1000, qpause: 1600, name: '0.8 + big pauses' },
-    '16': { mode: 'exact', speed: 0.8, pause: 1400, qpause: 2200, name: '0.8 + very big pauses' },
-    '17': { mode: 'live', speed: 0.8, name: 'live, fastest replies' }
+    '14': { speed: 0.9,  name: 'a bit slower, short pauses',  pace: 'Talk at a relaxed pace with short natural pauses between sentences.' },
+    '15': { speed: 0.85, name: 'slower, clear pauses',       pace: 'Talk slowly and clearly. Leave a clear pause after every sentence.' },
+    '16': { speed: 0.8,  name: 'slow, big pauses',           pace: 'Talk slowly. Pronounce every word fully. Leave a long pause after every sentence, and a longer one before a question.' },
+    '17': { speed: 0.75, name: 'slowest, very big pauses',   pace: 'Talk very slowly. Pronounce every word fully. Leave a very long pause after every sentence, and a longer one before a question.' }
   };
-  var ORDER_FAST_TO_SLOW = ['17', '14', '15', '16'];
+  var ORDER = ['14', '15', '16', '17'];
   var preset = '15';
-  try { var saved = localStorage.getItem('coachPreset'); if (PRESETS[saved]) preset = saved; } catch (e) {}
+  try { var saved = localStorage.getItem('coachPreset2'); if (PRESETS[saved]) preset = saved; } catch (e) {}
 
-  var pc = null, dc = null, mic = null, wakeLock = null, running = false;
-  var textBuf = '', ttsQueue = [], playing = false, currentAudio = null, generation = 0;
-
+  var pc = null, dc = null, mic = null, wakeLock = null, running = false, keyP = null, keyAt = 0;
   var $ = function (id) { return document.getElementById(id); };
-  function status(html) { $('status').innerHTML = html + ' &nbsp;·&nbsp; Pace: <b id="paceName">' + preset + ' (' + PRESETS[preset].name + ')</b>'; }
+  function status(t) { $('status').textContent = t; }
+  function orb(state) { $('orb').className = state || ''; }
   function log(cls, text) { var d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text; $('log').prepend(d); return d; }
-
   function report(kind, msg) {
-    try { fetch(BASE + '/log', { method: 'POST', headers: HDR, body: JSON.stringify({ kind: kind, msg: String(msg).slice(0, 500), preset: preset, ua: navigator.userAgent, t: new Date().toISOString() }) }).catch(function () {}); } catch (e) {}
+    try { fetch(BASE + '/log', { method: 'POST', headers: HDR, body: JSON.stringify({ kind: kind, msg: String(msg).slice(0, 500), preset: preset, t: new Date().toISOString() }) }).catch(function () {}); } catch (e) {}
   }
   window.addEventListener('error', function (e) { report('js-error', e.message + ' @' + e.lineno); });
-  function silentWavUrl() {
-    var n = 2400, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
-    function w(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
-    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); v.setUint32(16, 16, true);
-    v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 24000, true); v.setUint32(28, 48000, true);
-    v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
-    return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
-  }
-  function unlockAudio() {
-    var t = $('tts'); t.src = silentWavUrl(); t.play().catch(function (e) { report('unlock-failed', e.message); });
-    var r = $('remote'); try { r.play().catch(function () {}); } catch (e) {}
-  }
 
   function drawPresets() {
     var box = $('presets'); box.innerHTML = '';
-    Object.keys(PRESETS).forEach(function (k) {
+    ORDER.forEach(function (k) {
       var b = document.createElement('button');
       b.className = k === preset ? 'on' : '';
-      b.innerHTML = k + '<small>' + (PRESETS[k].mode === 'live' ? 'live' : PRESETS[k].speed + 'x') + '</small>';
+      b.innerHTML = k + '<small>' + PRESETS[k].speed + 'x</small>';
       b.onclick = function () { setPreset(k, true); };
       box.appendChild(b);
     });
-    var pn = $('paceName'); if (pn) pn.textContent = preset + ' (' + PRESETS[preset].name + ')';
   }
-
-  function send(obj) { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(obj)); }
-
-  function applyPresetToSession() {
+  function send(o) { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(o)); }
+  function applyPace() {
     var p = PRESETS[preset];
-    send({ type: 'session.update', session: {
-      type: 'realtime',
-      output_modalities: p.mode === 'live' ? ['audio'] : ['text'],
-      audio: { output: { speed: p.speed } }
-    }});
+    send({ type: 'session.update', session: { type: 'realtime', audio: { output: { speed: p.speed } } } });
+    send({ type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: 'Voice pace from now on: ' + p.pace }] } });
   }
-
   function setPreset(k, byUser) {
     if (!PRESETS[k]) return false;
-    var oldMode = PRESETS[preset].mode;
     preset = k;
-    try { localStorage.setItem('coachPreset', k); } catch (e) {}
+    try { localStorage.setItem('coachPreset2', k); } catch (e) {}
     drawPresets();
-    if (running) { applyPresetToSession(); }
-    if (byUser) log('sys', 'Pace set to ' + k + ' (' + PRESETS[k].name + ')');
-    if (oldMode !== PRESETS[k].mode) stopSpeech();
+    if (running) applyPace();
+    if (byUser) log('sys', 'Pace ' + k + ': ' + PRESETS[k].name);
     return true;
   }
 
-  // ---------- exact-pause mode: sentence-by-sentence TTS ----------
-  function stopSpeech() {
-    generation++;
-    ttsQueue = []; textBuf = '';
-    if (currentAudio) { try { currentAudio.pause(); } catch (e) {} currentAudio = null; }
-    playing = false;
+  // get the short-lived key early so tapping Start connects fast
+  function prefetchKey() {
+    keyAt = Date.now();
+    keyP = fetch(BASE + '/session', { method: 'POST', headers: HDR, body: JSON.stringify({ mode: 'live', speed: PRESETS[preset].speed }) })
+      .then(function (r) { if (!r.ok) throw new Error('session ' + r.status); return r.json(); });
+    keyP.catch(function () {});
+    return keyP;
   }
+  function freshKey() { if (!keyP || Date.now() - keyAt > 8 * 60 * 1000) prefetchKey(); var p = keyP; keyP = null; setTimeout(prefetchKey, 1000); return p; }
 
-  function enqueueSentence(s) {
-    s = s.trim(); if (!s) return;
-    var p = PRESETS[preset];
-    var gen = generation;
-    var item = { text: s, gen: gen, speed: p.speed, isQ: /\?\s*$/.test(s) };
-    item.blob = fetch(BASE + '/tts', { method: 'POST', headers: HDR, body: JSON.stringify({ text: s, speed: p.speed }) })
-      .then(function (r) { if (!r.ok) throw new Error('tts ' + r.status); return r.blob(); });
-    ttsQueue.push(item);
-    if (!playing) playNext();
-  }
-
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-
-  function playNext() {
-    if (!ttsQueue.length) { playing = false; return; }
-    playing = true;
-    var item = ttsQueue.shift();
-    item.blob.then(function (blob) {
-      if (item.gen !== generation) return;
-      var a = $('tts');
-      currentAudio = a;
-      a.src = URL.createObjectURL(blob);
-      return new Promise(function (resolve) {
-        a.onended = resolve; a.onerror = function () { report('tts-audio-error', 'media error'); resolve(); };
-        a.play().catch(function (e) { log('sys', 'Sound blocked: ' + e.message); report('play-blocked', e.message); resolve(); });
-      }).then(function () {
-        if (item.gen !== generation) return;
-        var p = PRESETS[preset];
-        var gap = ttsQueue.length ? (item.isQ ? p.qpause : p.pause) : 0;
-        return sleep(gap);
-      });
-    }).catch(function (e) { log('sys', 'Voice error: ' + e.message); report('tts-fetch', e.message); })
-      .then(function () { if (item.gen === generation) playNext(); });
-  }
-
-  function onTextDelta(delta) {
-    textBuf += delta;
-    var m;
-    while ((m = textBuf.match(/^([\s\S]*?[.!?…]+["')\]]*)(\s+)/))) {
-      enqueueSentence(m[1]);
-      textBuf = textBuf.slice(m[0].length);
-    }
-  }
-
-  // ---------- events from the model ----------
-  var coachBubble = null;
+  var bubble = null;
   function onEvent(ev) {
     switch (ev.type) {
-      case 'input_audio_buffer.speech_started':
-        stopSpeech();
-        break;
+      case 'input_audio_buffer.speech_started': orb('listening'); status('Listening…'); break;
+      case 'input_audio_buffer.speech_stopped': orb('thinking'); status('…'); break;
       case 'conversation.item.input_audio_transcription.completed':
         if (ev.transcript && ev.transcript.trim()) { log('me', ev.transcript.trim()); report('heard', ev.transcript.trim()); }
         break;
-      case 'response.created':
-        coachBubble = null; textBuf = '';
-        break;
-      case 'response.output_text.delta':
-        if (!coachBubble) { coachBubble = log('coach', ''); report('coach-text', 'first text'); }
-        coachBubble.textContent += ev.delta;
-        if (PRESETS[preset].mode === 'exact') onTextDelta(ev.delta);
-        break;
-      case 'response.output_text.done':
-        if (PRESETS[preset].mode === 'exact' && textBuf.trim()) { enqueueSentence(textBuf); textBuf = ''; }
-        break;
+      case 'response.created': bubble = null; break;
+      case 'output_audio_buffer.started': orb('speaking'); status('Coach talking (just talk to interrupt)'); break;
+      case 'output_audio_buffer.stopped': case 'output_audio_buffer.cleared': orb('listening'); status('Your turn, just talk'); break;
       case 'response.output_audio_transcript.delta':
-        if (!coachBubble) coachBubble = log('coach', '');
-        coachBubble.textContent += ev.delta;
-        break;
-      case 'response.function_call_arguments.done':
-        handleTool(ev);
-        break;
-      case 'error':
-        log('sys', 'Error: ' + (ev.error && ev.error.message || JSON.stringify(ev)));
-        report('model-error', ev.error && ev.error.message || JSON.stringify(ev));
-        break;
+        if (!bubble) { bubble = log('coach', ''); }
+        bubble.textContent += ev.delta; break;
+      case 'response.function_call_arguments.done': handleTool(ev); break;
+      case 'error': log('sys', 'Error: ' + (ev.error && ev.error.message)); report('model-error', ev.error && ev.error.message); break;
     }
   }
-
   function handleTool(ev) {
     var args = {}; try { args = JSON.parse(ev.arguments || '{}'); } catch (e) {}
     var out = { ok: false };
     if (ev.name === 'set_pace') {
       var k = String(args.preset || '');
       if (args.direction === 'slower' || args.direction === 'faster') {
-        var i = ORDER_FAST_TO_SLOW.indexOf(preset);
+        var i = ORDER.indexOf(preset);
         i = args.direction === 'slower' ? Math.min(i + 1, 3) : Math.max(i - 1, 0);
-        k = ORDER_FAST_TO_SLOW[i];
+        k = ORDER[i];
       }
-      if (setPreset(k, false)) { out = { ok: true, preset: k, description: PRESETS[k].name }; log('sys', 'Pace -> ' + k + ' (' + PRESETS[k].name + ')'); }
-      else out = { ok: false, error: 'unknown preset', current: preset };
+      if (setPreset(k, false)) { out = { ok: true, preset: k, pace: PRESETS[k].name }; log('sys', 'Pace ' + k + ': ' + PRESETS[k].name); }
     }
     send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: ev.call_id, output: JSON.stringify(out) } });
     send({ type: 'response.create' });
   }
 
-  // ---------- start / stop ----------
   function start() {
-    running = true;
-    unlockAudio();
+    running = true; $('go').disabled = true; $('go').textContent = 'Connecting…'; status('Connecting…'); orb('thinking');
     report('start', 'tapped start');
-    $('go').textContent = 'Connecting…'; $('go').disabled = true;
-    status('Connecting…');
-    var tokenP = fetch(BASE + '/session', { method: 'POST', headers: HDR, body: JSON.stringify({ preset: preset, mode: PRESETS[preset].mode, speed: PRESETS[preset].speed, localTime: new Date().toString() }) })
-      .then(function (r) { if (!r.ok) throw new Error('session ' + r.status); return r.json(); });
+    var t0 = Date.now();
     var micP = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    Promise.all([tokenP, micP]).then(function (res) {
-      var key = res[0].value || (res[0].client_secret && res[0].client_secret.value);
-      if (!key) throw new Error('no session key');
+    Promise.all([freshKey(), micP]).then(function (res) {
+      var key = res[0].value; if (!key) throw new Error('no session key');
       mic = res[1];
       pc = new RTCPeerConnection();
       pc.ontrack = function (e) { $('remote').srcObject = e.streams[0]; };
@@ -236,41 +150,37 @@
       dc = pc.createDataChannel('oai-events');
       dc.onmessage = function (m) { try { onEvent(JSON.parse(m.data)); } catch (e) {} };
       dc.onopen = function () {
-        applyPresetToSession();
-        send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text',
-          text: '[RJ just opened the coach app. Local time: ' + new Date().toString() + '. Open with a one-line hook and start the right session step from the plan now.]' }] } });
+        applyPace();
+        send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '[RJ just opened the coach. Local time: ' + new Date().toString() + '. Greet him in one short line and start the right step of the plan.]' }] } });
         send({ type: 'response.create' });
-        $('go').textContent = 'Stop'; $('go').className = 'live'; $('go').disabled = false;
-        status('Live. Just talk.');
-        report('connected', 'data channel open');
+        $('go').textContent = 'End call'; $('go').className = 'live'; $('go').disabled = false;
+        status('Connected'); report('connected', 'in ' + (Date.now() - t0) + ' ms');
       };
-      pc.onconnectionstatechange = function () { if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'disconnected')) { log('sys', 'Connection lost.'); stop(); } };
-      return pc.createOffer().then(function (offer) {
-        return pc.setLocalDescription(offer).then(function () {
-          return fetch('https://api.openai.com/v1/realtime/calls', { method: 'POST', body: offer.sdp, headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/sdp' } });
-        });
-      }).then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error('call ' + r.status + ' ' + t.slice(0, 120)); }); return r.text(); })
+      pc.onconnectionstatechange = function () { if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'disconnected')) { log('sys', 'Connection lost.'); report('lost', pc.connectionState); stop(); } };
+      return pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer).then(function () {
+        return fetch('https://api.openai.com/v1/realtime/calls', { method: 'POST', body: offer.sdp, headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/sdp' } });
+      }); }).then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error('call ' + r.status + ' ' + t.slice(0, 120)); }); return r.text(); })
         .then(function (sdp) { return pc.setRemoteDescription({ type: 'answer', sdp: sdp }); });
     }).then(function () {
       if (navigator.wakeLock) navigator.wakeLock.request('screen').then(function (w) { wakeLock = w; }).catch(function () {});
     }).catch(function (e) { log('sys', 'Could not start: ' + e.message); report('start-failed', e.message); stop(); });
   }
-
   function stop() {
-    running = false; stopSpeech();
+    running = false;
     try { if (dc) dc.close(); } catch (e) {}
     try { if (pc) pc.close(); } catch (e) {}
     if (mic) mic.getTracks().forEach(function (t) { t.stop(); });
     if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
-    pc = dc = mic = null;
-    $('go').textContent = 'Start talking'; $('go').className = ''; $('go').disabled = false;
-    status('Stopped.');
+    pc = dc = mic = null; orb('');
+    $('go').textContent = 'Start'; $('go').className = ''; $('go').disabled = false; status('Call ended.');
   }
 
-  if (!BASE) { $('go').disabled = true; $('status').textContent = 'Open the coach from your Telegram link (this page needs its private address).'; return; }
+  drawPresets();
+  if (!BASE) { status('Open the coach from your Telegram link (this page needs its private address).'); return; }
   $('go').onclick = function () { running ? stop() : start(); };
-  drawPresets(); status('Ready.'); report('page-open', 'loaded');
-  if (/[?&]autostart=1/.test(location.search)) status('Tap <b>Start talking</b> — your coach is waiting.');
+  prefetchKey().then(function () { $('go').disabled = false; status('Ready. Tap Start, then just talk.'); report('page-open', 'ready'); })
+    .catch(function (e) { $('go').disabled = false; status('Ready (key will load on Start).'); report('prefetch-failed', e.message); });
+  if (/[?&]start=1/.test(location.search)) { /* opened from a ping */ }
 })();
 </script>
 </body>
